@@ -9,6 +9,8 @@ AI 日报生成器 — 从 AIHOT 拉取当日精选，生成 Hexo 博文。
 """
 
 import json
+import gzip
+import re
 import urllib.request
 import urllib.parse
 import sys
@@ -41,6 +43,13 @@ SECTION_EMOJI = {
 
 # API 分类别名 → 博客版块
 CATEGORY_ALIAS = {"opinion": "tip"}
+
+# 去重时忽略的高频通用词
+_STOP_TOKENS = {
+    "ai", "llm", "gpt", "the", "and", "for", "app", "api", "model", "models",
+    "new", "via", "with", "from", "com", "www", "http", "https", "cn", "post",
+    "status", "x", "com",
+}
 
 # ── 标签词库（精简版，日报用） ──────────────────────────
 TAG_DICT = {
@@ -250,9 +259,16 @@ def _neg_ts(iso_str: str | None) -> float:
 
 
 def _http_json(url: str) -> dict:
-    req = urllib.request.Request(url, headers={"User-Agent": UA})
+    req = urllib.request.Request(url, headers={
+        "User-Agent": UA,
+        # AIHOT 接口只发压缩内容，必须显式声明 Accept-Encoding（否则返回 406）
+        "Accept-Encoding": "gzip",
+    })
     with urllib.request.urlopen(req, timeout=30) as resp:
-        return json.loads(resp.read().decode("utf-8"))
+        raw = resp.read()
+        if resp.headers.get("Content-Encoding", "").lower() == "gzip":
+            raw = gzip.decompress(raw)
+        return json.loads(raw.decode("utf-8"))
 
 
 def fetch_daily(date_str: str) -> list[dict]:
@@ -468,6 +484,112 @@ def generate_daily(items: list[dict], date_str: str) -> str:
     return "\n".join(lines)
 
 
+def _norm_title(t: str) -> str:
+    """标题归一化，用于去重"""
+    t = (t or "").strip().lower()
+    for ch in " \t\u3000:：-—_|/、，,。.！!？?（）()【】[]《》\"'“”‘’":
+        t = t.replace(ch, "")
+    return t
+
+
+def merge_items(daily_items: list[dict], fallback_items: list[dict],
+                min_daily: int = 8) -> list[dict]:
+    """合并官方日报条目与 items 端点候选，去重并规范排序。
+
+    官方日报每天条目数波动大（有时仅 3 条），当官方条目少于 min_daily 时
+    用 items 端点候选补齐，保证日报结构完整。官方条目排序权重恒高于候选，
+    因此同一版块内官方内容不会被候选挤掉。
+    """
+    if not daily_items:
+        return _dedup_fallback(fallback_items)
+    if len(daily_items) >= min_daily:
+        return daily_items
+
+    merged = list(daily_items)
+    for i, it in enumerate(merged):
+        it["rank"] = (0, i)
+
+    # 已接受条目的去重指纹（标题指纹 + 关键词集合）
+    accepted = [_title_fingerprint(it.get("title", "")) for it in daily_items]
+
+    for it in fallback_items:
+        fp = _title_fingerprint(it.get("title", ""))
+        if not fp["exact"]:
+            continue
+        # 与已接受条目重复（同一新闻的多次报道）则跳过
+        if any(_same_story(fp, a) for a in accepted):
+            continue
+        it["rank"] = (1, -int(it.get("score") or 0), _neg_ts(it.get("publishedAt")))
+        merged.append(it)
+        accepted.append(fp)
+
+    return merged
+
+
+def _dedup_fallback(items: list[dict]) -> list[dict]:
+    """fallback 独立使用时（官方日报缺失）内部去重"""
+    out = []
+    accepted = []
+    for it in items:
+        fp = _title_fingerprint(it.get("title", ""))
+        if not fp["exact"]:
+            continue
+        if any(_same_story(fp, a) for a in accepted):
+            continue
+        out.append(it)
+        accepted.append(fp)
+    return out
+
+
+def _title_fingerprint(title: str) -> dict:
+    """标题指纹：归一化标题 + 英文/数字关键词 + 字符 bigram
+
+    关键词从「原始标题」提取而非归一化标题，否则中英文相连会被粘成一个词
+    （如 "MiniMax M4" → "minimaxm4"），导致去重失效。
+    """
+    norm = _norm_title(title)
+    raw = (title or "").lower()
+    tokens = {t for t in re.findall(r"[a-z0-9]{2,}", raw) if t not in _STOP_TOKENS}
+    # 强特征词：含数字的版本号/型号（如 m4、k31、47），指向同一产品线
+    strong = {t for t in tokens if any(c.isdigit() for c in t)}
+    grams = {norm[i:i + 2] for i in range(len(norm) - 1)} if len(norm) > 1 else set()
+    return {"exact": norm, "tokens": tokens, "strong": strong, "grams": grams}
+
+
+def _same_story(a: dict, b: dict) -> bool:
+    """判断两个标题指纹是否指向同一新闻
+
+    判定顺序：完全相同 → 包含关系 → 字符相似度 → 关键词重合。
+    关键词规则要求「含数字的强特征词」参与，避免把同属两家公司但内容不同的
+    新闻误判为重复（例如 OpenAI+Anthropic 的密码学声明 vs 预训练损失曲线）。
+    """
+    if not a["exact"] or not b["exact"]:
+        return False
+    if a["exact"] == b["exact"]:
+        return True
+
+    # 一方是另一方的子串且长度接近（>70%）视为重复
+    shorter, longer = ((a["exact"], b["exact"]) if len(a["exact"]) <= len(b["exact"])
+                       else (b["exact"], a["exact"]))
+    if len(shorter) >= 12 and shorter in longer and len(shorter) / len(longer) > 0.7:
+        return True
+
+    # 字符 bigram 相似度（对中文标题有效）
+    if a["grams"] and b["grams"]:
+        inter = len(a["grams"] & b["grams"])
+        union = len(a["grams"] | b["grams"])
+        if union and inter / union >= 0.38:
+            return True
+
+    shared = a["tokens"] & b["tokens"]
+    if len(shared) >= 3:
+        return True
+    # 共享 ≥2 关键词，且其中含版本号类强特征词
+    if len(shared) >= 2 and (a["strong"] & b["strong"]):
+        return True
+    return False
+
+
 def main():
     parser = argparse.ArgumentParser(description="AI 日报生成器")
     parser.add_argument("--date", help="指定日期 (YYYY-MM-DD)，默认今天")
@@ -496,22 +618,30 @@ def main():
     items = []
 
     # 优先：官方日报端点（每日 UTC 00:00 后发布）
+    daily_items = []
     try:
         print(f"   API: dailies/{date_str}")
-        items = fetch_daily(date_str)
-        print(f"   ✅ daily 端点获取到 {len(items)} 条")
+        daily_items = fetch_daily(date_str)
+        print(f"   ✅ daily 端点获取到 {len(daily_items)} 条")
     except Exception as e:
         print(f"   ⚠️  daily 端点失败: {e}")
 
     # 回退：v1 items 端点 + 时间窗口过滤（官方日报尚未发布时使用）
+    fallback_items = []
+    try:
+        print(f"   API(fallback): items?mode=all&window=7d, 窗口 {since_iso} ~ {until_iso}")
+        fallback_items = fetch_items(since_iso, until_iso)
+        print(f"   ✅ fallback 获取到 {len(fallback_items)} 条")
+    except Exception as e:
+        print(f"   ⚠️  fallback 端点失败: {e}")
+
+    # 合并：官方日报条目优先；官方日报过少（<8 条）时用 fallback 补齐版块
+    items = merge_items(daily_items, fallback_items)
+    print(f"   📌 合并后共 {len(items)} 条（官方 {len(daily_items)} + 补充 {len(fallback_items)}）")
+
     if not items:
-        try:
-            print(f"   API(fallback): items?mode=all&window=7d, 窗口 {since_iso} ~ {until_iso}")
-            items = fetch_items(since_iso, until_iso)
-            print(f"   ✅ fallback 获取到 {len(items)} 条")
-        except Exception as e:
-            print(f"   ❌ fallback 也失败: {e}")
-            sys.exit(1)
+        print("❌ 无数据可生成日报")
+        sys.exit(1)
 
     if not items:
         print("❌ 无数据可生成日报")
