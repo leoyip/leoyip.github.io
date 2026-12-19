@@ -11,6 +11,7 @@ AI 周报深评数据获取器 — 拉取本周 AIHOT 数据，生成 Hexo 深�
 import json
 import urllib.request
 import urllib.parse
+import gzip
 import sys
 import os
 import argparse
@@ -23,6 +24,15 @@ from collections import Counter, defaultdict
 API_BASE = "https://aihot.news"
 UA = "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36"
 BLOG_POST_DIR = os.path.expanduser("~/MyCode/博客/source/_posts")
+
+# AIHOT 日报 section 标签 → 周报内部 category（与 generate_daily.py 保持一致）
+SECTION_CATEGORY_MAP = {
+    "模型发布/更新": "ai-models",
+    "产品发布/更新": "ai-products",
+    "行业动态": "industry",
+    "论文研究": "paper",
+    "技巧与观点": "tip",
+}
 
 # 高权重信源（评分加成）
 HIGH_WEIGHT_SOURCES = [
@@ -97,8 +107,88 @@ CLUSTER_TOPICS = {
 }
 
 
-def fetch_weekly_items(days: int = 7) -> list[dict]:
-    """拉取最近 N 天精选条目（v1 接口，游标分页）"""
+def fetch_daily_items(date_str: str) -> list[dict]:
+    """从 AIHOT 官方日报端点拉取指定日期的条目（历史区间回补用）
+
+    AIHOT 的 /api/v1/items 只接受 window=24h|7d，不支持自定义历史区间；
+    但 /api/v1/dailies/{YYYY-MM-DD} 可按日回溯，故历史周报走这条路径。
+    """
+    req = urllib.request.Request(f"{API_BASE}/api/v1/dailies/{date_str}", headers={
+        "User-Agent": UA,
+        "Accept-Encoding": "gzip",
+    })
+    with urllib.request.urlopen(req, timeout=30) as resp:
+        raw = resp.read()
+        if resp.headers.get("Content-Encoding", "").lower() == "gzip":
+            raw = gzip.decompress(raw)
+        data = json.loads(raw.decode("utf-8"))
+
+    report = data.get("report") or {}
+    items = []
+    for section in report.get("sections", []):
+        cat = SECTION_CATEGORY_MAP.get(section.get("label"), "industry")
+        for it in section.get("items", []):
+            items.append({
+                "title": it.get("title", "") or "",
+                "source": (it.get("source") or {}).get("name", ""),
+                "url": (it.get("links") or {}).get("original", ""),
+                "summary": it.get("summary", "") or "",
+                "category": cat,
+                "publishedAt": report.get("date", "") + "T00:00:00Z",
+            })
+    for fl in report.get("flashes", []):
+        items.append({
+            "title": fl.get("title", "") or "",
+            "source": (fl.get("source") or {}).get("name", ""),
+            "url": (fl.get("links") or {}).get("original", ""),
+            "summary": fl.get("summary", "") or "",
+            "category": "industry",
+            "publishedAt": report.get("date", "") + "T00:00:00Z",
+        })
+    return items
+
+
+def fetch_range_items(start_date: str, end_date: str) -> list[dict]:
+    """按日遍历 dailies 端点，聚合 [start_date, end_date] 区间的全部条目"""
+    start = datetime.strptime(start_date, "%Y-%m-%d").date()
+    end = datetime.strptime(end_date, "%Y-%m-%d").date()
+
+    all_items = []
+    cur = start
+    while cur <= end:
+        d = cur.strftime("%Y-%m-%d")
+        try:
+            items = fetch_daily_items(d)
+        except Exception as e:
+            print(f"   ⚠️ {d} 拉取失败: {e}", file=sys.stderr)
+            items = []
+        print(f"   {d}: {len(items)} 条", file=sys.stderr)
+        all_items.extend(items)
+        cur += timedelta(days=1)
+
+    # 去重（同一 id 只保留一条）
+    seen = set()
+    unique = []
+    for it in all_items:
+        key = (it.get("title") or "", it.get("url") or "")
+        if key in seen:
+            continue
+        seen.add(key)
+        unique.append(it)
+    return unique
+
+
+def fetch_weekly_items(days: int = 7,
+                       start_date: str | None = None,
+                       end_date: str | None = None) -> list[dict]:
+    """拉取条目。
+
+    - 指定 start_date/end_date：走 dailies 端点按日回溯（历史区间）
+    - 否则：走 items 端点拉最近 N 天精选（v1 接口，游标分页）
+    """
+    if start_date and end_date:
+        return fetch_range_items(start_date, end_date)
+
     since = datetime.now(timezone.utc) - timedelta(days=days)
     since_iso = since.strftime("%Y-%m-%dT%H:%M:%SZ")
 
@@ -113,9 +203,16 @@ def fetch_weekly_items(days: int = 7) -> list[dict]:
         if cursor:
             url += f"&cursor={urllib.parse.quote(cursor)}"
 
-        req = urllib.request.Request(url, headers={"User-Agent": UA})
+        req = urllib.request.Request(url, headers={
+            "User-Agent": UA,
+            # AIHOT 接口只发压缩内容，必须显式声明 Accept-Encoding（否则返回 406）
+            "Accept-Encoding": "gzip",
+        })
         with urllib.request.urlopen(req, timeout=30) as resp:
-            data = json.loads(resp.read().decode("utf-8"))
+            raw = resp.read()
+            if resp.headers.get("Content-Encoding", "").lower() == "gzip":
+                raw = gzip.decompress(raw)
+            data = json.loads(raw.decode("utf-8"))
 
         batch = data.get("items", [])
         # v1 字段映射
@@ -235,13 +332,18 @@ def format_weekly_md(
     # 计算第几周
     start_dt = datetime.strptime(week_start, "%Y-%m-%d")
     week_num = start_dt.isocalendar()[1]
-    # 月份以「结束日」为准，保证标题与文件名（now.month）一致
-    month = now.month
+    # 月份以「结束日」为准，保证标题与文件名一致
+    end_dt = datetime.strptime(week_end, "%Y-%m-%d")
+    # 历史回补时，date 用区间结束日而非今天；否则用当前时间
+    is_backfill = (now.strftime("%Y-%m-%d") != week_end)
+    stamp = end_dt.strftime("%Y-%m-%d 10:00:00") if is_backfill else now.strftime("%Y-%m-%d %H:%M:%S")
+    month = end_dt.month
+    year = end_dt.year
 
     lines = []
     lines.append("---")
-    lines.append(f"title: AI 周报深度点评 · {now.year}年{month}月第{week_num}周")
-    lines.append(f"date: {now.strftime('%Y-%m-%d %H:%M:%S')}")
+    lines.append(f"title: AI 周报深度点评 · {year}年{month}月第{week_num}周")
+    lines.append(f"date: {stamp}")
     lines.append("categories: AI周报")
     lines.append("tags:")
     lines.append("  - AI")
@@ -336,7 +438,7 @@ def format_weekly_md(
     lines.append("---")
     lines.append(f"*📡 数据来源：AI HOT (aihot.news) · "
                  f"覆盖时间：{week_start} - {week_end} · "
-                 f"生成时间：{now.strftime('%Y-%m-%d %H:%M')} 北京时间*")
+                 f"生成时间：{stamp} 北京时间*")
     lines.append("")
 
     return "\n".join(lines)
@@ -348,15 +450,25 @@ def main():
     parser.add_argument("--topics", type=int, default=5, help="深度分析话题数，默认 5")
     parser.add_argument("--markdown", action="store_true", help="生成 Hexo 博文（含 AI 占位符）")
     parser.add_argument("--json-only", action="store_true", help="仅输出 JSON 到 stdout")
+    parser.add_argument("--start", type=str, default=None,
+                        help="历史回补：起始日 YYYY-MM-DD（与 --end 同时使用）")
+    parser.add_argument("--end", type=str, default=None,
+                        help="历史回补：结束日 YYYY-MM-DD（与 --start 同时使用）")
+    parser.add_argument("--out", type=str, default=None,
+                        help="输出文件路径（默认写到 source/_posts/）")
     args = parser.parse_args()
 
     # 计算时间窗口
     now = datetime.now(timezone(timedelta(hours=8)))
-    week_start = (now - timedelta(days=args.days)).strftime("%Y-%m-%d")
-    week_end = now.strftime("%Y-%m-%d")
+    if args.start and args.end:
+        week_start = args.start
+        week_end = args.end
+    else:
+        week_start = (now - timedelta(days=args.days)).strftime("%Y-%m-%d")
+        week_end = now.strftime("%Y-%m-%d")
 
     print(f"📡 拉取 {week_start} - {week_end} AI 精选数据...", file=sys.stderr)
-    items = fetch_weekly_items(args.days)
+    items = fetch_weekly_items(args.days, start_date=args.start, end_date=args.end)
     print(f"   总计: {len(items)} 条精选条目", file=sys.stderr)
 
     # 聚类
@@ -396,10 +508,12 @@ def main():
         md = format_weekly_md(top, items, week_start, week_end)
 
         week_num = datetime.strptime(week_start, "%Y-%m-%d").isocalendar()[1]
-        filename = f"AI-周报深评-{now.year}-{now.month:02d}-第{week_num}周.md"
-        filepath = os.path.join(BLOG_POST_DIR, filename)
+        end_dt = datetime.strptime(week_end, "%Y-%m-%d")
+        # 历史回补用区间结束日定年月，保证文件名与标题指向该周
+        filename = f"AI-周报深评-{end_dt.year}-{end_dt.month:02d}-第{week_num}周.md"
+        filepath = args.out or os.path.join(BLOG_POST_DIR, filename)
 
-        os.makedirs(BLOG_POST_DIR, exist_ok=True)
+        os.makedirs(os.path.dirname(filepath) or ".", exist_ok=True)
         with open(filepath, "w", encoding="utf-8") as f:
             f.write(md)
 
